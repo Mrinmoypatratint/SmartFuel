@@ -1,12 +1,21 @@
 name: CD - Deploy to Production (Gated & Protected)
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'Source/**'
+      - '.gitignore'
+      - 'static/assets/audio/**'
+      - 'static/assets/animations/**'
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       release_ref:
-        description: 'Git tag or commit SHA to deploy to production'
+        description: 'Git branch, tag, or commit SHA to deploy to production'
         required: true
         default: 'main'
       confirm_zero_data_loss_policy:
@@ -24,8 +33,9 @@ concurrency:
 
 jobs:
   production-gate-and-audit:
-    name: Production Gated Audit & Safety Pre-Check
+    name: Production Gate, Tests & Safety Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -50,7 +60,7 @@ jobs:
         run: |
           echo "Auditing Production environment secrets..."
           if [ -z "$PROD_HOST" ] || [ -z "$PROD_SSH_KEY" ]; then
-            echo "::error::PRODUCTION_HOST and PRODUCTION_SSH_KEY must be configured in GitHub Secrets to execute automated CD deployment."
+            echo "::error::PRODUCTION_HOST and PRODUCTION_SSH_KEY must be configured in GitHub Secrets before running CD deployment."
             echo "configured=false" >> $GITHUB_OUTPUT
             exit 1
           else
@@ -60,13 +70,46 @@ jobs:
 
       - name: Enforce Zero Data Loss Static Architecture Check
         run: |
-          if [ -f "compose.yaml" ]; then
-            if grep -E 'down\s+-v|--volumes|rm\s+-rf\s+storage' compose.yaml; then
-              echo "CRITICAL SECURITY FAULT: Volume deletion directives found in compose.yaml!"
-              exit 1
+          for file in compose.yaml compose.cloudpanel.yaml; do
+            if [ -f "$file" ]; then
+              if grep -E 'down\s+-v|--volumes|rm\s+-rf\s+storage' "$file"; then
+                echo "CRITICAL SECURITY FAULT: Volume deletion directives found in $file!"
+                exit 1
+              fi
             fi
-            echo "Zero Data Loss architectural validation passed."
-          fi
+          done
+          echo "Zero Data Loss architectural validation passed."
+
+      - name: Install System Dependencies for Test Gate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            libgl1 \
+            libglib2.0-0 \
+            libgomp1 \
+            ca-certificates
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Dependencies & Run Pre-Deploy Lint + Tests
+        env:
+          SESSION_SECRET: "ci-test-session-secret-at-least-32-characters-long"
+          ADMIN_EMAIL: "ci-admin@smartfuel.test"
+          ADMIN_PASSWORD: "StrongCIPassword2026!"
+          COOKIE_SECURE: "0"
+          DEMO_MODE: "1"
+          SEED_DEMO: "1"
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          ruff check app/ tests/
+          pytest -q --tb=short tests/
 
     outputs:
       configured: ${{ steps.secrets-check.outputs.configured }}
@@ -74,132 +117,184 @@ jobs:
   deploy-production:
     name: Production Deployment with Pre-Flight Backup
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [production-gate-and-audit]
     if: needs.production-gate-and-audit.outputs.configured == 'true'
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.release_ref || github.ref }}
-
       - name: Setup SSH Connection
         uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.PRODUCTION_SSH_KEY }}
 
       - name: Add Known Hosts
+        env:
+          PROD_HOST: ${{ secrets.PRODUCTION_HOST }}
+          PROD_PORT: ${{ secrets.PRODUCTION_PORT || '22' }}
         run: |
           mkdir -p ~/.ssh
-          ssh-keyscan -H ${{ secrets.PRODUCTION_HOST }} >> ~/.ssh/known_hosts
+          ssh-keyscan -p "$PROD_PORT" -H "$PROD_HOST" >> ~/.ssh/known_hosts
 
       - name: Execute Production Deployment & Hot Backup
         env:
           PROD_HOST: ${{ secrets.PRODUCTION_HOST }}
           PROD_USER: ${{ secrets.PRODUCTION_USER || 'deploy' }}
-          DEPLOY_PATH: ${{ vars.PRODUCTION_DEPLOY_PATH || '/opt/apps/fuel' }}
+          PROD_PORT: ${{ secrets.PRODUCTION_PORT || '22' }}
+          DEPLOY_PATH: ${{ vars.PRODUCTION_DEPLOY_PATH || '/opt/smartfuel-anpr' }}
+          BACKUP_DIR: ${{ vars.PRODUCTION_BACKUP_PATH || '/opt/smartfuel-backups' }}
           TARGET_REF: ${{ github.event.inputs.release_ref || github.ref_name }}
-          COMMIT_SHA: ${{ github.sha }}
         run: |
-          echo "Connecting to Production server: $PROD_USER@$PROD_HOST..."
-          ssh $PROD_USER@$PROD_HOST "bash -s" << 'EOF'
+          echo "Connecting to Production server: $PROD_USER@$PROD_HOST:$PROD_PORT (path=$DEPLOY_PATH, ref=$TARGET_REF)..."
+          ssh -p "$PROD_PORT" "$PROD_USER@$PROD_HOST" \
+            "DEPLOY_PATH=$(printf %q "$DEPLOY_PATH") BACKUP_DIR=$(printf %q "$BACKUP_DIR") TARGET_REF=$(printf %q "$TARGET_REF") bash -s" << 'EOF'
             set -euo pipefail
-            DEPLOY_DIR="${DEPLOY_PATH:-/opt/apps/fuel}"
-            echo "Production Directory: $DEPLOY_DIR"
-            cd "$DEPLOY_DIR"
-            
-            # =========================================================================
-            # STEP 1: MANDATORY PRE-FLIGHT HOT BACKUP (ZERO DATA LOSS PROTOCOL)
-            # =========================================================================
-            mkdir -p backups
-            TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-            echo ">>> CREATING HOT BACKUP ($TIMESTAMP) <<<"
-            
-            if [ -d "storage" ]; then
-              tar -czf "backups/smartfuel-storage-$TIMESTAMP.tar.gz" storage/ || true
-              echo "Storage backup created."
+
+            if [ ! -d "$DEPLOY_PATH/.git" ]; then
+              echo "ERROR: Git repository not found at $DEPLOY_PATH."
+              echo "Run one-time VPS setup first: git clone <REPO_URL> $DEPLOY_PATH"
+              exit 1
             fi
-            
-            if [ -f "compose.yaml" ] && docker compose ps -q database >/dev/null 2>&1; then
-              docker compose exec -T database pg_dump -U postgres smartfuel | gzip > "backups/smartfuel-pg-$TIMESTAMP.sql.gz" || true
-              echo "PostgreSQL hot backup created."
+
+            cd "$DEPLOY_PATH"
+
+            if [ ! -f ".env" ]; then
+              echo "ERROR: $DEPLOY_PATH/.env not found."
+              echo "Copy .env.example to $DEPLOY_PATH/.env and configure production secrets before deploying."
+              exit 1
             fi
-            
-            # Record previous good commit
+
+            COMPOSE_CMD=(docker compose -f compose.yaml)
+            if [ -f "compose.cloudpanel.yaml" ]; then
+              COMPOSE_CMD+=(-f compose.cloudpanel.yaml)
+            fi
+
+            # =========================================================================
+            # STEP 1: PRE-FLIGHT HOT BACKUP (ZERO DATA LOSS PROTOCOL)
+            # =========================================================================
+            mkdir -p "$BACKUP_DIR"
+            chmod 700 "$BACKUP_DIR"
+            RUNNING_SERVICES="$("${COMPOSE_CMD[@]}" ps --status running --services 2>/dev/null || true)"
+
+            if echo "$RUNNING_SERVICES" | grep -qx 'database' && echo "$RUNNING_SERVICES" | grep -qx 'web'; then
+              echo ">>> CREATING PRE-FLIGHT BACKUP IN $BACKUP_DIR <<<"
+              bash ops/backup.sh "$BACKUP_DIR"
+            elif echo "$RUNNING_SERVICES" | grep -qx 'database'; then
+              TS="$(date -u +%Y%m%dT%H%M%SZ)"
+              echo ">>> DATABASE RUNNING (WEB STOPPED) — BACKING UP POSTGRES IN $BACKUP_DIR <<<"
+              "${COMPOSE_CMD[@]}" exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip -9 > "$BACKUP_DIR/smartfuel-db-$TS.sql.gz"
+              test -s "$BACKUP_DIR/smartfuel-db-$TS.sql.gz"
+            else
+              echo "First deployment detected (containers not yet running) — skipping pre-flight backup."
+            fi
+
+            # Record previous known-good commit for SRE rollback
             git rev-parse HEAD > .previous_known_good_commit || true
-            
+
             # =========================================================================
             # STEP 2: SAFE GIT SYNC
             # =========================================================================
-            echo "Fetching latest changes..."
-            git fetch origin
-            git checkout -f "$TARGET_REF"
-            git pull origin "$TARGET_REF"
-            
-            # =========================================================================
-            # STEP 3: DEPENDENCY UPDATE & SERVICE RECYCLE
-            # =========================================================================
-            if [ -d ".venv" ]; then
-              echo "Updating virtual environment packages..."
-              .venv/bin/pip install --upgrade pip
-              .venv/bin/pip install -r requirements.txt
+            echo "Fetching latest changes for ref: $TARGET_REF..."
+            git fetch origin --tags
+            if git show-ref --verify --quiet "refs/remotes/origin/$TARGET_REF"; then
+              git checkout -f -B "$TARGET_REF" "origin/$TARGET_REF"
+            else
+              git checkout -f "$TARGET_REF"
             fi
-            
-            echo "Recycling production service..."
-            if systemctl is-active --quiet smartfuel 2>/dev/null; then
-              pkill -f 'uvicorn app.main:app' || true
-              sleep 2
-              systemctl status smartfuel --no-pager
-            elif [ -f "compose.yaml" ]; then
-              docker compose build --pull
-              docker compose up -d --remove-orphans
+
+            # Re-evaluate compose files after checkout (in case compose.cloudpanel.yaml was just added)
+            COMPOSE_CMD=(docker compose -f compose.yaml)
+            if [ -f "compose.cloudpanel.yaml" ]; then
+              COMPOSE_CMD+=(-f compose.cloudpanel.yaml)
             fi
-            
+
+            # =========================================================================
+            # STEP 3: BUILD & ZERO-DATA-LOSS CONTAINER RECYCLE
+            # =========================================================================
+            echo "Validating Docker Compose configuration..."
+            "${COMPOSE_CMD[@]}" config --quiet
+
+            echo "Building and starting database + web containers..."
+            "${COMPOSE_CMD[@]}" build --pull web
+            "${COMPOSE_CMD[@]}" up -d --remove-orphans database web
+
+            # =========================================================================
+            # STEP 4: LOCAL LOOPBACK HEALTH CHECK
+            # =========================================================================
+            APP_PORT="$(grep -E '^APP_PORT=' .env | tail -n1 | cut -d= -f2- | tr -d "\"'\r " || true)"
+            APP_PORT="${APP_PORT:-8000}"
+            LOCAL_HEALTH="http://127.0.0.1:${APP_PORT}/api/health"
+            echo "Waiting for local container health at $LOCAL_HEALTH..."
+
+            HEALTHY=0
+            for i in $(seq 1 20); do
+              if curl -fsS "$LOCAL_HEALTH" >/dev/null 2>&1; then
+                HEALTHY=1
+                echo "Local container health verified:"
+                curl -fsS "$LOCAL_HEALTH"
+                echo ""
+                break
+              fi
+              sleep 3
+            done
+
+            if [ "$HEALTHY" -ne 1 ]; then
+              echo "ERROR: Local container failed health check on $LOCAL_HEALTH"
+              "${COMPOSE_CMD[@]}" ps
+              "${COMPOSE_CMD[@]}" logs --tail=80 database web
+              exit 1
+            fi
+
             echo "Deployment routine completed."
           EOF
 
   production-health-verification:
     name: Production Post-Deployment Health Verification
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: [deploy-production]
     steps:
       - name: Verify Production HTTPS Endpoints & Health Check
         env:
-          PROD_URL: ${{ vars.PRODUCTION_URL || 'https://fuel.cscsetu.com' }}
+          PROD_URL: ${{ vars.PRODUCTION_URL || 'https://cngkavach.systems' }}
         run: |
           echo "Probing Production URL: $PROD_URL..."
           HEALTH_URL="$PROD_URL/api/health"
-          
+
           MAX_ATTEMPTS=12
           SLEEP_SECONDS=5
           SUCCESS=0
-          
+
           for i in $(seq 1 $MAX_ATTEMPTS); do
             echo "Attempt $i of $MAX_ATTEMPTS to probe $HEALTH_URL..."
             HTTP_CODE=$(curl -k -s -o /tmp/prod_health.json -w "%{http_code}" "$HEALTH_URL" || echo "ERR")
             if [ "$HTTP_CODE" = "200" ]; then
               echo "SUCCESS: Production health check verified (HTTP 200)!"
               cat /tmp/prod_health.json
+              echo ""
               SUCCESS=1
               break
             fi
             echo "Endpoint returned $HTTP_CODE, waiting $SLEEP_SECONDS seconds..."
             sleep $SLEEP_SECONDS
           done
-          
+
           if [ "$SUCCESS" -ne 1 ]; then
             echo "CRITICAL ALERT: Production health verification failed!"
             exit 1
           fi
 
+          if ! curl -fsS -o /dev/null "$HEALTH_URL"; then
+            echo "::warning::HTTPS endpoint responded over -k, but strict TLS verification failed. Check CloudPanel SSL/TLS certificate for $PROD_URL."
+          fi
+
       - name: Verify Island Display & Security Headers
         env:
-          PROD_URL: ${{ vars.PRODUCTION_URL || 'https://fuel.cscsetu.com' }}
+          PROD_URL: ${{ vars.PRODUCTION_URL || 'https://cngkavach.systems' }}
         run: |
           echo "Verifying security headers on production..."
           curl -k -s -I "$PROD_URL/login" | grep -iE 'content-security-policy|x-frame-options|x-content-type-options' || true
-          
+
           echo "Verifying /cng-display station screen availability..."
           CNG_STATUS=$(curl -k -s -o /dev/null -w "%{http_code}" "$PROD_URL/cng-display" || echo "ERR")
           echo "CNG Display status: $CNG_STATUS"
-          
+
           echo "Production deployment and verification completed successfully."

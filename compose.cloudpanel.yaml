@@ -1,0 +1,7 @@
+# Compose override for CloudPanel / Nginx reverse-proxy VPS hosts.
+# CloudPanel already serves ports 80 and 443 via Nginx, so this binds the app
+# strictly to host loopback for Nginx reverse-proxying.
+services:
+  web:
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"

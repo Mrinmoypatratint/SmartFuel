@@ -27,7 +27,7 @@ def test_verify_plate_skipped_when_no_api_key(monkeypatch):
 
 def test_verify_plate_dual_confirmed(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-mock-test-key-12345")
-    
+
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {
@@ -64,7 +64,7 @@ def test_verify_plate_dual_confirmed(monkeypatch):
 
 def test_verify_plate_ai_override_optical_misread(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "sk-mock-test-key-12345")
-    
+
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {

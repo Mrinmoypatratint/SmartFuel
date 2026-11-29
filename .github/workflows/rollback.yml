@@ -55,68 +55,73 @@ jobs:
       - name: Add Known Hosts
         env:
           TARGET_HOST: ${{ github.event.inputs.target_environment == 'production' && secrets.PRODUCTION_HOST || secrets.STAGING_HOST }}
+          TARGET_PORT: ${{ github.event.inputs.target_environment == 'production' && (secrets.PRODUCTION_PORT || '22') || (secrets.STAGING_PORT || '22') }}
         run: |
           mkdir -p ~/.ssh
-          ssh-keyscan -H $TARGET_HOST >> ~/.ssh/known_hosts
+          ssh-keyscan -p "$TARGET_PORT" -H "$TARGET_HOST" >> ~/.ssh/known_hosts
 
       - name: Execute Server Rollback Procedure
         env:
           TARGET_HOST: ${{ github.event.inputs.target_environment == 'production' && secrets.PRODUCTION_HOST || secrets.STAGING_HOST }}
-          TARGET_USER: ${{ github.event.inputs.target_environment == 'production' && secrets.PRODUCTION_USER || secrets.STAGING_USER }}
+          TARGET_USER: ${{ github.event.inputs.target_environment == 'production' && (secrets.PRODUCTION_USER || 'deploy') || (secrets.STAGING_USER || 'deploy') }}
+          TARGET_PORT: ${{ github.event.inputs.target_environment == 'production' && (secrets.PRODUCTION_PORT || '22') || (secrets.STAGING_PORT || '22') }}
           DEPLOY_PATH: ${{ github.event.inputs.target_environment == 'production' && (vars.PRODUCTION_DEPLOY_PATH || '/opt/smartfuel-anpr') || (vars.STAGING_DEPLOY_PATH || '/opt/smartfuel-anpr-staging') }}
+          BACKUP_DIR: ${{ vars.PRODUCTION_BACKUP_PATH || '/opt/smartfuel-backups' }}
           TARGET_COMMIT: ${{ github.event.inputs.rollback_to_commit_sha }}
           RESTORE_DB: ${{ github.event.inputs.restore_database }}
         run: |
-          echo "Connecting to $TARGET_USER@$TARGET_HOST for emergency rollback..."
-          ssh $TARGET_USER@$TARGET_HOST "bash -s" << 'EOF'
+          echo "Connecting to $TARGET_USER@$TARGET_HOST:$TARGET_PORT for emergency rollback..."
+          ssh -p "$TARGET_PORT" "$TARGET_USER@$TARGET_HOST" \
+            "DEPLOY_PATH=$(printf %q "$DEPLOY_PATH") BACKUP_DIR=$(printf %q "$BACKUP_DIR") TARGET_COMMIT=$(printf %q "$TARGET_COMMIT") RESTORE_DB=$(printf %q "$RESTORE_DB") bash -s" << 'EOF'
             set -euo pipefail
-            DEPLOY_DIR="${DEPLOY_PATH}"
-            cd "$DEPLOY_DIR"
-            
+            cd "$DEPLOY_PATH"
+
             echo "=== SRE EMERGENCY ROLLBACK TRIGGERED ==="
-            
-            # Determine rollback commit
+
             if [ -n "$TARGET_COMMIT" ]; then
               ROLLBACK_SHA="$TARGET_COMMIT"
             elif [ -f ".previous_known_good_commit" ]; then
-              ROLLBACK_SHA=$(cat .previous_known_good_commit)
+              ROLLBACK_SHA="$(cat .previous_known_good_commit)"
             else
               echo "ERROR: No target commit specified and .previous_known_good_commit not found!"
               exit 1
             fi
-            
+
             echo "Rolling back application code to commit: $ROLLBACK_SHA"
-            git fetch --all
+            git fetch --all --tags
             git checkout -f "$ROLLBACK_SHA"
-            
-            # Optional Database Restoration (Only if explicitly checked)
+
+            COMPOSE_CMD=(docker compose -f compose.yaml)
+            if [ -f "compose.cloudpanel.yaml" ]; then
+              COMPOSE_CMD+=(-f compose.cloudpanel.yaml)
+            fi
+
             if [ "$RESTORE_DB" = "true" ]; then
               echo ">>> RESTORING DATABASE FROM LATEST PRE-FLIGHT BACKUP <<<"
-              LATEST_BACKUP=$(ls -t private-backups/smartfuel-db-*.sql.gz | head -1)
+              LATEST_BACKUP="$(ls -t "$BACKUP_DIR"/smartfuel-db-*.sql.gz private-backups/smartfuel-db-*.sql.gz 2>/dev/null | head -1 || true)"
               if [ -n "$LATEST_BACKUP" ] && [ -f "$LATEST_BACKUP" ]; then
                 echo "Restoring from backup: $LATEST_BACKUP"
-                gunzip -c "$LATEST_BACKUP" | docker compose exec -T database sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+                gunzip -c "$LATEST_BACKUP" | "${COMPOSE_CMD[@]}" exec -T database sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
                 echo "Database restored successfully."
               else
-                echo "WARNING: No backup file found in private-backups/ to restore."
+                echo "WARNING: No backup file found in $BACKUP_DIR or private-backups/ to restore."
               fi
             else
               echo "Preserving existing database data (application-only rollback)."
             fi
-            
-            # Rebuild and restart containers
+
             echo "Rebuilding and restarting service containers..."
-            docker compose build --pull
-            docker compose up -d --remove-orphans
-            
+            "${COMPOSE_CMD[@]}" build --pull web
+            "${COMPOSE_CMD[@]}" up -d --remove-orphans database web
+
             echo "Waiting for container initialization..."
             sleep 10
-            docker compose ps
+            "${COMPOSE_CMD[@]}" ps
           EOF
 
       - name: Verify Post-Rollback Health Check
         env:
-          TARGET_URL: ${{ github.event.inputs.target_environment == 'production' && (vars.PRODUCTION_URL || format('https://{0}', secrets.PRODUCTION_HOST)) || (vars.STAGING_URL || format('http://{0}:8000', secrets.STAGING_HOST)) }}
+          TARGET_URL: ${{ github.event.inputs.target_environment == 'production' && (vars.PRODUCTION_URL || 'https://cngkavach.systems') || (vars.STAGING_URL || format('http://{0}:8000', secrets.STAGING_HOST)) }}
         run: |
           echo "Verifying health post-rollback at: $TARGET_URL..."
           HTTP_STATUS=$(curl -k -s -o /dev/null -w "%{http_code}" "$TARGET_URL/api/health" || echo "ERR")

@@ -33,6 +33,7 @@ services:
       retries: 10
   proxy:
     image: caddy:2-alpine
+    profiles: ["caddy"]
     restart: unless-stopped
     ports:
       - "80:80"
